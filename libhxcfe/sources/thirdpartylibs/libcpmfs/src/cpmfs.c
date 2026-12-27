@@ -1,6 +1,7 @@
 /* Copyright (c) 2025 Arthur DAUZAT
  * SPDX-License-Identifier: BSD-3-Clause */
 
+#include <sys/types.h>
 #include <string.h>
 
 #include "cpmfs_internal.h"

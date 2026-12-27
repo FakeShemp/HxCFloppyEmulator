@@ -164,6 +164,10 @@ ifeq ($(TARGET), mingw64)
 XML_PARSER_EXPAT = xmlparse.o xmlrole.o xmltok.o xcs.o random_rand_s.o
 endif
 
+ifeq ($(TARGET), Emscripten)
+XML_PARSER_EXPAT = xmlparse.o xmlrole.o xmltok.o xcs.o random_getentropy.o
+endif
+
 BASE = floppy_loader.o floppy_utils.o floppy_ifmode.o loaders_list.o crc.o std_crc32.o track_generator.o trackutils.o \
 		trackeditor.o sector_extractor.o display_track.o fluxStreamAnalyzer.o streamConvert.o script_exec.o env.o
 
@@ -1054,6 +1058,9 @@ random_arc4random_buf.o : ../sources/thirdpartylibs/expat/lib/random_arc4random_
 	$(CC) -o $@ -c $< -I../sources/thirdpartylibs/expat/lib/ $(CFLAGS) -DHAVE_MEMMOVE -DXML_DEV_URANDOM -DXML_GE=1
 
 random_rand_s.o : ../sources/thirdpartylibs/expat/lib/random_rand_s.c
+	$(CC) -o $@ -c $< -I../sources/thirdpartylibs/expat/lib/ $(CFLAGS) -DHAVE_MEMMOVE -DXML_DEV_URANDOM -DXML_GE=1
+
+random_getentropy.o : ../sources/thirdpartylibs/expat/lib/random_getentropy.c
 	$(CC) -o $@ -c $< -I../sources/thirdpartylibs/expat/lib/ $(CFLAGS) -DHAVE_MEMMOVE -DXML_DEV_URANDOM -DXML_GE=1
 
 ftdi_d2xxmode.o : ftdi.c ftdi.h ftd2xx.h WinTypes.h

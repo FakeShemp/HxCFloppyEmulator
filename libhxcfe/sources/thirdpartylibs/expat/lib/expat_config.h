@@ -56,9 +56,12 @@
 #undef HAVE_GETRANDOM
 #undef HAVE_SYSCALL_GETRANDOM
 
-#ifdef  WIN32
+#if defined(WIN32) || defined(__EMSCRIPTEN__)
 #undef HAVE_ARC4RANDOM
 #undef HAVE_ARC4RANDOM_BUF
+#if defined(__EMSCRIPTEN__)
+#define HAVE_GETENTROPY 1
+#endif
 #else
 #define HAVE_ARC4RANDOM 1
 #define HAVE_ARC4RANDOM_BUF 1

@@ -21,21 +21,14 @@ md5_check () {
 	fi;
 }
 
-if [ $OSTYPE == 'darwin'* ] || [ $1 = "1" ] ; then
-export DOWNLOADURL=https://github.com/fltk/fltk/releases/download/release-1.4.5/fltk-1.4.5-source.tar.gz
-export DOWNLOADHASH="8308c6bb9ebc8580807a3834be4fcf54"
-export ARCHIVENAMEBASE=fltk-1.4.5-source
-export PATCHFILE=
-export FOLDERNAME=fltk-1.4.5
+if [ $1 == 'Darwin' ] ; then
+	export DOWNLOADURL=https://github.com/fltk/fltk/releases/download/release-1.4.5/fltk-1.4.5-source.tar.gz
+	export DOWNLOADHASH="8308c6bb9ebc8580807a3834be4fcf54"
+	export ARCHIVENAMEBASE=fltk-1.4.5-source
+	export PATCHFILE=
+	export FOLDERNAME=fltk-1.4.5
 else
-
-	if [ -z ${EMSDK+x} ]; then
-		export DOWNLOADURL=https://github.com/fltk/fltk/releases/download/release-1.4.5/fltk-1.4.5-source.tar.gz
-		export DOWNLOADHASH="8308c6bb9ebc8580807a3834be4fcf54"
-		export ARCHIVENAMEBASE=fltk-1.4.5-source
-		export PATCHFILE=fltk-1.4.x-vc6.patch
-		export FOLDERNAME=fltk-1.4.5
-	else
+	if [ $1 == "Emscripten" ]; then
 		# https://github.com/MoAlyousef/fltk_wasm32_emscripten/tree/emscripten
 		# ("emscripten" branch)
 		# + in Fl_Emscripten_Graphics_Driver.cxx
@@ -47,11 +40,17 @@ else
 		export ARCHIVENAMEBASE=fltk-1.4.0-wasm32
 		export PATCHFILE=
 		export FOLDERNAME=fltk-1.4.0-wasm32
+	else
+		export DOWNLOADURL=https://github.com/fltk/fltk/releases/download/release-1.4.5/fltk-1.4.5-source.tar.gz
+		export DOWNLOADHASH="8308c6bb9ebc8580807a3834be4fcf54"
+		export ARCHIVENAMEBASE=fltk-1.4.5-source
+		export PATCHFILE=fltk-1.4.x-vc6.patch
+		export FOLDERNAME=fltk-1.4.5
 	fi
 fi
 
 if [[ ! -d fltk-1.x.x ]]; then
-	wget $DOWNLOADURL -nc || exit 1
+	wget --user-agent="Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0" $DOWNLOADURL -nc || exit 1
 
 	md5_check
 	if [ "$?" -ne "1" ]; then

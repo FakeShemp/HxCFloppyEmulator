@@ -102,6 +102,8 @@ AI Assisted modifications :
 
 -> IPF Loader : New built-in CT Raw (*.ct/*.ctr/*.raw) decoder. The SPS CAPS
                 library is no longer needed to load the CT Raw dumps.
+                The revolutions are compared to find the weak bits and the
+                exact track length.
 
 -> A2R Loader : A2R 2.x and 3.x support completed : raw captures (STRM/RWCP),
                 solved tracks (SLVD), hard sectored disks, all drives types,

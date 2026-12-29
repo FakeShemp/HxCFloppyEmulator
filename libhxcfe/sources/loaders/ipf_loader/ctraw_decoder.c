@@ -65,7 +65,9 @@ Cells block (packed) :
 	bit 15 = 0 : bits 14-0  : number of bytes to copy from the packed data.
 	bit 15 = 1 : bits 14-12 : right shift (bits), bits 11-0 : length (bytes),
 	             followed by a 16-bit byte offset : copy from the first revolution.
-	The unpacked data are the concatenated revolutions.
+	The unpacked data are the concatenated revolutions. This is a continuous stream cut at
+	the first byte boundary following each index : there is no missing or duplicated
+	cell between two revolutions.
 
 Timing block (packed) :
 	LZ77 like. Both the packed and unpacked data are processed from the end to the beginning.
@@ -121,6 +123,24 @@ Timing block (packed) :
 // Bitrate variation (+/- 1/1000) under which the track bitrate is considered as constant.
 #define CTR_TIMING_THRESHOLD    30
 
+// Revolution length search range around the first revolution size (cells)
+#define CTR_LENGTH_RANGE        64
+// Revolutions comparison : block size, resynchronization range (cells)
+#define CTR_BLOCK_SIZE          64
+#define CTR_RESYNC_RANGE        32
+#define CTR_RESYNC_WIDE_RANGE   160
+// Number of wide range searches per revolution. (Slow on the unformatted tracks)
+#define CTR_RESYNC_WIDE_COUNT   64
+// Minimum improvement needed to change the position (cells)
+#define CTR_RESYNC_MARGIN       8
+// Area checked at the beginning of the track to get the index join position :
+// maximum size and minimum improvement needed to change the length (cells)
+#define CTR_JOIN_AREA           16384
+#define CTR_JOIN_MIN            1024
+// Two differences separated by less than this number of cells are part of the same area.
+#define CTR_WEAK_MERGE          16
+#define CTR_MAX_REVOLUTIONS     16
+
 typedef struct ctr_data_
 {
 	uint32_t id;
@@ -139,7 +159,10 @@ typedef struct ctr_block_
 typedef struct ctr_track_
 {
 	uint8_t *  cells;          // All revolutions
+	uint32_t   cells_cnt;      // Total number of cells
+	uint32_t   rev_cnt;
 	uint32_t   rev_size;       // First revolution size (bytes)
+	uint32_t   rev_len;        // Revolution length (cells)
 
 	uint32_t * timing;
 	uint32_t   timing_cnt;
@@ -173,7 +196,7 @@ static int ctr_get_block(const uint8_t * buf, uint32_t size, ctr_block * blk)
 	return std_crc32(0x00000000, blk->packed, blk->packed_size) == ipfd_be32(buf + 16);
 }
 
-static uint8_t * ctr_unpack_cells(ctr_block * blk, uint32_t * rev_size)
+static uint8_t * ctr_unpack_cells(ctr_block * blk, uint32_t * rev_size, uint32_t * rev_cnt)
 {
 	const uint8_t * in;
 	uint8_t * out;
@@ -263,6 +286,7 @@ static uint8_t * ctr_unpack_cells(ctr_block * blk, uint32_t * rev_size)
 		goto error;
 
 	*rev_size = size0;
+	*rev_cnt = nbrev;
 
 	return out;
 
@@ -365,6 +389,325 @@ static void ctr_free_track(ctr_track * trk)
 	memset(trk, 0, sizeof(ctr_track));
 }
 
+static int ctr_getcell(const uint8_t * buf, uint32_t pos)
+{
+	return (buf[pos >> 3] >> (7 - (pos & 7))) & 1;
+}
+
+static void ctr_setcell(uint8_t * buf, uint32_t pos, int state)
+{
+	if(state)
+		buf[pos >> 3] |= (0x80 >> (pos & 7));
+	else
+		buf[pos >> 3] &= ~(0x80 >> (pos & 7));
+}
+
+// Get 32 cells. (Cells after the end of the stream : 0)
+static uint32_t ctr_get32(const ctr_track * trk, uint32_t pos)
+{
+	uint32_t i, idx, end;
+	uint64_t val;
+
+	idx = pos >> 3;
+	end = trk->cells_cnt >> 3;
+
+	val = 0;
+	for(i = 0; i < 5; i++)
+	{
+		val <<= 8;
+		if(idx + i < end)
+			val |= trk->cells[idx + i];
+	}
+
+	return (uint32_t)(val >> (8 - (pos & 7)));
+}
+
+static uint32_t ctr_popcount(uint32_t v)
+{
+	v = v - ((v >> 1) & 0x55555555);
+	v = (v & 0x33333333) + ((v >> 2) & 0x33333333);
+	v = (v + (v >> 4)) & 0x0F0F0F0F;
+
+	return (v * 0x01010101) >> 24;
+}
+
+// Number of differences between two areas of the stream. (len : multiple of 32)
+static uint32_t ctr_compare(const ctr_track * trk, uint32_t pos1, uint32_t pos2, uint32_t len)
+{
+	uint32_t i, cnt;
+
+	cnt = 0;
+	for(i = 0; i < len; i += 32)
+		cnt += ctr_popcount(ctr_get32(trk, pos1 + i) ^ ctr_get32(trk, pos2 + i));
+
+	return cnt;
+}
+
+// Number of matching cells at the beginning of the first two revolutions. (A few read errors are allowed)
+static uint32_t ctr_match_length(const ctr_track * trk, uint32_t len)
+{
+	uint32_t i, cnt;
+
+	cnt = 0;
+	for(i = 0; i < CTR_JOIN_AREA; i += 32)
+	{
+		cnt += ctr_compare(trk, i, len + i, 32);
+		if(cnt > 4 + (i / 256))
+			break;
+	}
+
+	return i;
+}
+
+// Find the exact revolution length : distance giving the best match of the stream with itself.
+static uint32_t ctr_find_length(const ctr_track * trk)
+{
+	uint32_t size, len, best_len, best, cnt, cmp_len;
+	int i, delta;
+
+	size = trk->rev_size * 8;
+
+	if(trk->rev_cnt < 2 || size <= CTR_LENGTH_RANGE || trk->cells_cnt < size + CTR_LENGTH_RANGE + 1024)
+		return size;
+
+	cmp_len = (trk->cells_cnt - size - CTR_LENGTH_RANGE) & ~31;
+
+	best_len = size;
+	best = 0xFFFFFFFF;
+
+	// 0, -1, 1, -2, 2 ... : On equality the nearest length is kept.
+	for(i = 0; i <= CTR_LENGTH_RANGE * 2; i++)
+	{
+		delta = (i & 1) ? -((i + 1) / 2) : (i / 2);
+		len = size + delta;
+
+		cnt = ctr_compare(trk, 0, len, cmp_len);
+		if(cnt < best)
+		{
+			best = cnt;
+			best_len = len;
+		}
+	}
+
+	// Some cells may be added or lost in the middle of the track (write splice) :
+	// the end of the revolution must match the beginning of the next one.
+	// Keep the length giving the longest match from the beginning of the track.
+	if(best_len > CTR_JOIN_AREA && best_len + CTR_JOIN_AREA + CTR_RESYNC_WIDE_RANGE < trk->cells_cnt)
+	{
+		size = best_len;
+		best = ctr_match_length(trk, size) + CTR_JOIN_MIN;
+
+		for(i = 1; i <= CTR_RESYNC_WIDE_RANGE * 2; i++)
+		{
+			delta = (i & 1) ? -((i + 1) / 2) : (i / 2);
+
+			cnt = ctr_match_length(trk, size + delta);
+			if(cnt > best)
+			{
+				best = cnt;
+				best_len = size + delta;
+			}
+		}
+	}
+
+	return best_len;
+}
+
+// Compare the revolutions. When most of the revolutions have the same content this content is used
+// (read errors), otherwise the cells are flagged as weak and the most common content is kept.
+// Return the number of weak cells, or -1 on memory allocation error.
+static int32_t ctr_find_weak(const ctr_track * trk, uint8_t * data, uint8_t * weak)
+{
+	uint32_t pos, i, j, k, n, len, nbrev, cnt, best, end, last, same, bestsame, bestrev, nbweak, nbblk;
+	uint32_t * offsets;       // Position of each block of the first revolution in the other revolutions
+	uint32_t off[CTR_MAX_REVOLUTIONS];
+	uint32_t p[CTR_MAX_REVOLUTIONS];
+	uint32_t wide[CTR_MAX_REVOLUTIONS];
+	uint32_t cur;
+	int s, bests, range;
+
+	len = trk->rev_len;
+
+	nbrev = trk->rev_cnt;
+	if(nbrev > CTR_MAX_REVOLUTIONS)
+		nbrev = CTR_MAX_REVOLUTIONS;
+
+	if(nbrev < 3)
+		return 0;
+
+	nbblk = (len + CTR_BLOCK_SIZE - 1) / CTR_BLOCK_SIZE;
+	offsets = malloc(nbblk * nbrev * sizeof(uint32_t));
+	if(!offsets)
+		return -1;
+
+	// Follow each revolution. Some cells may be added or lost in the unstable areas (write splices...).
+	for(k = 0; k < nbrev; k++)
+	{
+		off[k] = k * len;
+		wide[k] = CTR_RESYNC_WIDE_COUNT;
+	}
+
+	for(i = 0; i < nbblk; i++)
+	{
+		pos = i * CTR_BLOCK_SIZE;
+		offsets[i * nbrev] = 0;
+
+		for(k = 1; k < nbrev; k++)
+		{
+			best = ctr_compare(trk, pos, pos + off[k], CTR_BLOCK_SIZE);
+			if(best && pos + off[k] + (CTR_BLOCK_SIZE * 2) + CTR_RESYNC_WIDE_RANGE < trk->cells_cnt)
+			{
+				// Out of sync ? Check a longer area to not be fooled by a weak area.
+				// (Several positions are possible in the gaps : always recheck when the data begin)
+				range = CTR_RESYNC_RANGE;
+				if(wide[k])
+				{
+					wide[k]--;
+					range = CTR_RESYNC_WIDE_RANGE;
+				}
+
+				bests = 0;
+				best = ctr_compare(trk, pos, pos + off[k], CTR_BLOCK_SIZE * 2);
+				cur = best;
+				for(s = 1; s <= range * 2; s++)
+				{
+					int delta = (s & 1) ? -((s + 1) / 2) : (s / 2);
+
+					cnt = ctr_compare(trk, pos, pos + off[k] + delta, CTR_BLOCK_SIZE * 2);
+					if(cnt < best)
+					{
+						best = cnt;
+						bests = delta;
+					}
+				}
+
+				if(best <= CTR_BLOCK_SIZE / 16 && best + CTR_RESYNC_MARGIN <= cur)
+					off[k] += bests;
+			}
+
+			offsets[(i * nbrev) + k] = off[k];
+		}
+	}
+
+	nbweak = 0;
+	pos = 0;
+	while(pos < len)
+	{
+		// Quick check of the identical blocks.
+		if(!(pos % CTR_BLOCK_SIZE) && pos + CTR_BLOCK_SIZE <= len)
+		{
+			cnt = 0;
+			for(k = 1; k < nbrev; k++)
+			{
+				j = pos + offsets[((pos / CTR_BLOCK_SIZE) * nbrev) + k];
+				if(j + CTR_BLOCK_SIZE <= trk->cells_cnt)
+					cnt += ctr_compare(trk, pos, j, CTR_BLOCK_SIZE);
+			}
+
+			if(!cnt)
+			{
+				pos += CTR_BLOCK_SIZE;
+				continue;
+			}
+		}
+
+		// Find the end of the area with differences.
+		last = 0;
+		end = pos;
+		for(i = pos; i < len && ( i == pos || i - last < CTR_WEAK_MERGE ); i++)
+		{
+			for(k = 1; k < nbrev; k++)
+			{
+				j = i + offsets[((i / CTR_BLOCK_SIZE) * nbrev) + k];
+				if(j < trk->cells_cnt && ctr_getcell(trk->cells, j) != ctr_getcell(trk->cells, i))
+				{
+					last = i;
+					end = i + 1;
+					break;
+				}
+			}
+
+			if(end == pos)
+				break;
+		}
+
+		if(end == pos)
+		{
+			pos++;
+			continue;
+		}
+
+		// Usable revolutions in this area. The first one is always present.
+		n = 0;
+		for(k = 0; k < nbrev; k++)
+		{
+			j = offsets[((pos / CTR_BLOCK_SIZE) * nbrev) + k];
+			if(end + j > trk->cells_cnt)
+				continue;
+
+			// Cells added or lost here : the content can't be compared.
+			i = (end / CTR_BLOCK_SIZE) + 1;
+			if(i >= nbblk)
+				i = nbblk - 1;
+
+			if(offsets[(i * nbrev) + k] != j)
+				continue;
+
+			i = pos / CTR_BLOCK_SIZE;
+			if(i && offsets[((i - 1) * nbrev) + k] != j)
+				continue;
+
+			p[n++] = j;
+		}
+
+		// Find the most common content.
+		bestsame = 0;
+		bestrev = 0;
+		for(k = 0; k < n; k++)
+		{
+			same = 0;
+			for(j = 0; j < n; j++)
+			{
+				for(i = pos; i < end; i++)
+				{
+					if(ctr_getcell(trk->cells, i + p[k]) != ctr_getcell(trk->cells, i + p[j]))
+						break;
+				}
+
+				if(i == end)
+					same++;
+			}
+
+			if(same > bestsame)
+			{
+				bestsame = same;
+				bestrev = k;
+			}
+		}
+
+		if(n >= 3)
+		{
+			for(i = pos; i < end; i++)
+				ctr_setcell(data, i, ctr_getcell(trk->cells, i + p[bestrev]));
+		}
+
+		// Not enough usable revolutions : a short area is only the result of a cell added or lost.
+		if(n >= 3 ? (bestsame * 2 <= n) : ((end - pos) > CTR_BLOCK_SIZE * 2))
+		{
+			for(i = pos; i < end; i++)
+				ctr_setcell(weak, i, 1);
+
+			nbweak += (end - pos);
+		}
+
+		pos = end;
+	}
+
+	free(offsets);
+
+	return (int32_t)nbweak;
+}
+
 static int ctr_decode_track(HXCFE * hxcfe, const uint8_t * buf, uint32_t size, ctr_track * trk)
 {
 	ctr_block timing, cells;
@@ -384,9 +727,12 @@ static int ctr_decode_track(HXCFE * hxcfe, const uint8_t * buf, uint32_t size, c
 	if(!ctr_get_block(buf + 8 + timing_size, cells_size, &cells))
 		return 0;
 
-	trk->cells = ctr_unpack_cells(&cells, &trk->rev_size);
+	trk->cells = ctr_unpack_cells(&cells, &trk->rev_size, &trk->rev_cnt);
 	if(!trk->cells)
 		return 0;
+
+	trk->cells_cnt = cells.unpacked_size * 8;
+	trk->rev_len = ctr_find_length(trk);
 
 	// The track is still usable without the timing.
 	if(ctr_get_block(buf + 8, timing_size, &timing))
@@ -412,7 +758,7 @@ static int ctr_set_timing(HXCFE * hxcfe, HXCFE_SIDE * side, ctr_track * trk)
 	// Skip the first value and the incomplete values around the index.
 	t = &trk->timing[2];
 	cnt = trk->timing_cnt - 3;
-	nbbytes = trk->rev_size;
+	nbbytes = (trk->rev_len + 7) >> 3;
 
 	// The timing of some dumps only covers a part of the track.
 	if(cnt < nbbytes - (nbbytes / 10) || cnt > nbbytes + (nbbytes / 10))
@@ -479,22 +825,48 @@ static int ctr_set_timing(HXCFE * hxcfe, HXCFE_SIDE * side, ctr_track * trk)
 static HXCFE_SIDE * ctr_build_side(HXCFE * hxcfe, ctr_track * trk)
 {
 	HXCFE_SIDE * side;
+	uint32_t i, len;
+	int32_t nbweak;
 
-	side = ipfd_alloc_side(trk->rev_size * 8);
+	side = ipfd_alloc_side(trk->rev_len);
 	if(!side)
 		return NULL;
 
-	memcpy(side->databuffer, trk->cells, trk->rev_size);
+	len = (trk->rev_len + 7) >> 3;
+
+	for(i = 0; i < trk->rev_len; i++)
+		ctr_setcell(side->databuffer, i, ctr_getcell(trk->cells, i));
 
 	side->bitrate = ((CTR_RPM / 60) * side->tracklen) >> 1;
 
-	if(!ctr_set_timing(hxcfe, side, trk))
+	side->flakybitsbuffer = calloc(1, len);
+	if(!side->flakybitsbuffer)
+		goto error;
+
+	nbweak = ctr_find_weak(trk, side->databuffer, side->flakybitsbuffer);
+	if(nbweak < 0)
+		goto error;
+
+	hxcfe->hxc_printf(MSG_DEBUG,"CT Raw Loader : %d weak cells",nbweak);
+
+	if(!nbweak)
 	{
-		hxcfe_freeSide(NULL, side);
-		return NULL;
+		free(side->flakybitsbuffer);
+		side->flakybitsbuffer = NULL;
+	}
+
+	// The timing of the unformatted tracks is meaningless.
+	if((uint32_t)nbweak < trk->rev_len / 2)
+	{
+		if(!ctr_set_timing(hxcfe, side, trk))
+			goto error;
 	}
 
 	return side;
+
+error:
+	hxcfe_freeSide(NULL, side);
+	return NULL;
 }
 
 // The "CAPS" record is followed by a "DATA" record. ("INFO" record in the IPF files)
@@ -691,7 +1063,7 @@ int CTRAW_decoder_Load_DiskFile(HXCFE_IMGLDR * imgldr_ctx, HXCFE_FLOPPY * floppy
 			}
 			else if(ctr_decode_track(hxcfe, &file[tracks[i][j].offset], tracks[i][j].size, &trk))
 			{
-				hxcfe->hxc_printf(MSG_DEBUG,"CT Raw Loader : Track %d:%d : %d cells",i,j,trk.rev_size * 8);
+				hxcfe->hxc_printf(MSG_DEBUG,"CT Raw Loader : Track %d:%d : %d cells",i,j,trk.rev_len);
 				side = ctr_build_side(hxcfe, &trk);
 				ctr_free_track(&trk);
 			}

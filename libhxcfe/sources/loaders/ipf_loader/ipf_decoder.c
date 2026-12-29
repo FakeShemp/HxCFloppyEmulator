@@ -212,7 +212,7 @@ typedef struct ipfd_ctx_
 	uint32_t        splitpos;
 }ipfd_ctx;
 
-static uint32_t ipfd_be32(const uint8_t * p)
+uint32_t ipfd_be32(const uint8_t * p)
 {
 	return ((uint32_t)p[0]<<24) | ((uint32_t)p[1]<<16) | ((uint32_t)p[2]<<8) | (uint32_t)p[3];
 }
@@ -1250,7 +1250,7 @@ static uint32_t ipfd_copy_splice(uint8_t * dst, const uint8_t * src, uint32_t le
 	return j;
 }
 
-static HXCFE_SIDE * ipfd_alloc_side(uint32_t tracklen)
+HXCFE_SIDE * ipfd_alloc_side(uint32_t tracklen)
 {
 	HXCFE_SIDE * side;
 	uint32_t len;
@@ -1278,7 +1278,7 @@ static HXCFE_SIDE * ipfd_alloc_side(uint32_t tracklen)
 	return side;
 }
 
-static HXCFE_SIDE * ipfd_unformatted_side(uint8_t fill)
+HXCFE_SIDE * ipfd_unformatted_side(uint8_t fill)
 {
 	HXCFE_SIDE * side;
 	uint32_t len;
@@ -1382,7 +1382,7 @@ int IPF_decoder_IsValidFile(HXCFE_IMGLDR * imgldr_ctx, char * path)
 	return ret;
 }
 
-static int ipfd_check_header_crc(const uint8_t * rec, uint32_t size)
+int ipfd_check_header_crc(const uint8_t * rec, uint32_t size)
 {
 	uint8_t tmp[IPF_RECORD_HEADER_SIZE];
 	uint32_t crc;

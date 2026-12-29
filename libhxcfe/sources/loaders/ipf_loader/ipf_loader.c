@@ -59,6 +59,7 @@
 #include "ipf_loader.h"
 #include "ipf_writer.h"
 #include "ipf_decoder.h"
+#include "ctraw_decoder.h"
 
 #include "libhxcadaptor.h"
 
@@ -84,16 +85,16 @@
 
 // IPF decoder selection (LOADER_IPF_DECODER) :
 // 0 -> Auto -> SPS CAPS library if available or Built-in decoder for .ipf files
-// 1 -> Built-in decoder for .ipf files (CT Raw .ct/.ctr files need the SPS CAPS library)
+// 1 -> Built-in decoder
 // 2 -> SPS CAPS library
-static int IPF_useCapsLib(HXCFE * hxcfe, char * path)
+// CT Raw files : the built-in decoder is used unless the SPS CAPS library is explicitly selected.
+static int IPF_useCapsLib(HXCFE * hxcfe, int ctraw)
 {
-	int capslib = init_caps_lib(hxcfe);
 	int libcfg = hxcfe_getEnvVarValue( hxcfe, "LOADER_IPF_DECODER" );
 
-	if( capslib && ( libcfg == 0 || libcfg == 2 ) && hxc_checkfileext(path,"ipf",SYS_PATH_TYPE) )
+	if( libcfg == 2 || ( libcfg == 0 && !ctraw ) )
 	{
-		return 1;
+		return init_caps_lib(hxcfe) ? 1 : 0;
 	}
 
 	return 0;
@@ -103,24 +104,27 @@ int IPF_libIsValidDiskFile( HXCFE_IMGLDR * imgldr_ctx, HXCFE_IMGLDR_FILEINFOS * 
 {
 	imgldr_ctx->hxcfe->hxc_printf(MSG_DEBUG,"IPF_libIsValidDiskFile");
 
+	// The .raw extension is shared with other formats (KryoFlux streams...) : CT Raw content only.
+	if(hxc_checkfileext(imgfile->path,"raw",SYS_PATH_TYPE))
+	{
+		return CTRAW_decoder_IsValidFile(imgldr_ctx, imgfile->path);
+	}
+
 	if(hxc_checkfileext(imgfile->path,"ipf",SYS_PATH_TYPE) || hxc_checkfileext(imgfile->path,"ct",SYS_PATH_TYPE) || hxc_checkfileext(imgfile->path,"ctr",SYS_PATH_TYPE))
 	{
 		imgldr_ctx->hxcfe->hxc_printf(MSG_DEBUG,"IPF_libIsValidDiskFile : IPF file !");
 
-		if( !IPF_useCapsLib(imgldr_ctx->hxcfe, imgfile->path) )
-		{
-			return IPF_decoder_IsValidFile(imgldr_ctx, imgfile->path);
-		}
-
-		if(init_caps_lib(imgldr_ctx->hxcfe))
+		if( CTRAW_decoder_IsValidFile(imgldr_ctx, imgfile->path) == HXCFE_VALIDFILE )
 		{
 			return HXCFE_VALIDFILE;
 		}
-		else
+
+		if( IPF_useCapsLib(imgldr_ctx->hxcfe, 0) )
 		{
-			imgldr_ctx->hxcfe->hxc_printf(MSG_ERROR,"IPF_libIsValidDiskFile : No Caps lib available!");
-			return HXCFE_INTERNALERROR;
+			return HXCFE_VALIDFILE;
 		}
+
+		return IPF_decoder_IsValidFile(imgldr_ctx, imgfile->path);
 	}
 	else
 	{
@@ -703,10 +707,20 @@ alloc_error:
 
 int IPF_libLoad_DiskFile(HXCFE_IMGLDR * imgldr_ctx,HXCFE_FLOPPY * floppydisk,char * imgfile,void * parameters)
 {
-	if( IPF_useCapsLib(imgldr_ctx->hxcfe, imgfile) )
+	int ctraw;
+
+	ctraw = ( CTRAW_decoder_IsValidFile(imgldr_ctx, imgfile) == HXCFE_VALIDFILE );
+
+	if( IPF_useCapsLib(imgldr_ctx->hxcfe, ctraw) )
 	{
 		imgldr_ctx->hxcfe->hxc_printf(MSG_INFO_1,"IPF Loader : SPS CAPS library decoder");
 		return IPF_capsLibLoad_DiskFile(imgldr_ctx, floppydisk, imgfile);
+	}
+
+	if( ctraw )
+	{
+		imgldr_ctx->hxcfe->hxc_printf(MSG_INFO_1,"IPF Loader : Built-in CT Raw decoder");
+		return CTRAW_decoder_Load_DiskFile(imgldr_ctx, floppydisk, imgfile);
 	}
 
 	imgldr_ctx->hxcfe->hxc_printf(MSG_INFO_1,"IPF Loader : Built-in decoder");

@@ -99,7 +99,9 @@ AI Assisted modifications :
                 needed to load the IPF files.
                 LOADER_IPF_DECODER : 0 -> built-in decoder (default)
                                      1 -> SPS CAPS library
-                CT Raw files (*.ct/*.ctr) still use the SPS CAPS library.
+
+-> IPF Loader : New built-in CT Raw (*.ct/*.ctr/*.raw) decoder. The SPS CAPS
+                library is no longer needed to load the CT Raw dumps.
 
 -> A2R Loader : A2R 2.x and 3.x support completed : raw captures (STRM/RWCP),
                 solved tracks (SLVD), hard sectored disks, all drives types,
